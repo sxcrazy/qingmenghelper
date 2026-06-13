@@ -636,6 +636,21 @@ async def fetch_my_recent_matches(connection, puuid, player_name, tagline):
     except Exception as e:
         print(f"[home] 主页战绩加载失败: {e}")
 
+
+# ================= 评分辅助函数 =================
+QUEUE_RANKED = {420, 440}
+QUEUE_ARAM = {450, 2400}
+QUEUE_NORMAL = {430, 480}
+QUEUE_SKIP = {3140, 1700}
+REMAKE_SECONDS = 300
+MIN_GAMES = 3
+
+def _classify_queue(qid):
+    if qid in QUEUE_RANKED: return "ranked"
+    if qid in QUEUE_ARAM: return "aram"
+    if qid in QUEUE_NORMAL: return "normal"
+    return "skip"
+
 def _score_kda(k, d, a):
     if d == 0: return 100.0
     ratio = (k + a) / d
@@ -654,71 +669,59 @@ def _score_dmg(dmg, gold):
     if ratio >= 0.6: return 40 + (ratio - 0.6) * 75
     return max(0, ratio / 0.6 * 40)
 
-def _score_vision(vs, game_minutes):
-    if game_minutes <= 0: return 50
-    per_min = vs / game_minutes if vs else 0
-    if per_min >= 2.0: return 100
-    if per_min >= 1.2: return 70 + (per_min - 1.2) * 37.5
-    if per_min >= 0.6: return 40 + (per_min - 0.6) * 50
-    return max(0, per_min / 0.6 * 40)
+def _score_vision(vs, mins):
+    if mins <= 0: return 50
+    pm = vs / mins if vs else 0
+    if pm >= 2.0: return 100
+    if pm >= 1.2: return 70 + (pm - 1.2) * 37.5
+    if pm >= 0.6: return 40 + (pm - 0.6) * 50
+    return max(0, pm / 0.6 * 40)
 
-def _score_cs(cs, game_minutes):
-    if game_minutes <= 0: return 50
-    per_min = cs / game_minutes
-    if per_min >= 8: return 100
-    if per_min >= 6: return 70 + (per_min - 6) * 15
-    if per_min >= 4: return 40 + (per_min - 4) * 15
-    return max(0, per_min / 4 * 40)
+def _score_cs(cs, mins):
+    if mins <= 0: return 50
+    pm = cs / mins
+    if pm >= 8: return 100
+    if pm >= 6: return 70 + (pm - 6) * 15
+    if pm >= 4: return 40 + (pm - 4) * 15
+    return max(0, pm / 4 * 40)
 
-def _score_survival(d, game_minutes):
-    if game_minutes <= 0: return 50
-    per_min = d / game_minutes
-    if per_min <= 0.15: return 100
-    if per_min <= 0.3: return 75 + (0.3 - per_min) * 166.7
-    if per_min <= 0.5: return 45 + (0.5 - per_min) * 150
-    return max(0, 45 - (per_min - 0.5) * 60)
-
-QUEUE_RANKED = {420, 440}
-QUEUE_ARAM = {450, 2400}
-QUEUE_NORMAL = {430, 480}
-QUEUE_SKIP = {3140, 1700}
-REMAKE_SECONDS = 300
-MIN_GAMES = 3
-
-def _classify_queue(qid):
-    if qid in QUEUE_RANKED: return "ranked"
-    if qid in QUEUE_ARAM: return "aram"
-    if qid in QUEUE_NORMAL: return "normal"
-    return "skip"
+def _score_survival(d, mins):
+    if mins <= 0: return 50
+    pm = d / mins
+    if pm <= 0.15: return 100
+    if pm <= 0.3: return 75 + (0.3 - pm) * 166.7
+    if pm <= 0.5: return 45 + (0.5 - pm) * 150
+    return max(0, 45 - (pm - 0.5) * 60)
 
 def _calc_score_group(games):
     if not games: return None
     n = len(games)
     s_wr = s_kda = s_dmg = s_vis = s_cs = s_surv = 0
     tw = tk = td = ta = 0
-
     for g in games:
-        s = g['stats']; m = g['mins']
-        k, d, a = s.get('kills',0), s.get('deaths',0), s.get('assists',0)
-        gold = s.get('goldEarned',0)
-        dmg = s.get('totalDamageDealtToChampions',0)
-        vs = s.get('visionScore',0)
-        cs = s.get('totalMinionsKilled',0) + s.get('neutralMinionsKilled',0)
-
-        if s.get('win'): tw += 1
+        s = g["stats"]; m = g["mins"]
+        k, d, a = s.get("kills",0), s.get("deaths",0), s.get("assists",0)
+        gold = s.get("goldEarned",0)
+        dmg = s.get("totalDamageDealtToChampions",0)
+        vs = s.get("visionScore",0)
+        cs = s.get("totalMinionsKilled",0) + s.get("neutralMinionsKilled",0)
+        if s.get("win"): tw += 1
         tk += k; td += d; ta += a
-        s_wr += 100 if s.get('win') else 0
+        s_wr += 100 if s.get("win") else 0
         s_kda += _score_kda(k, d, a)
         s_dmg += _score_dmg(dmg, gold)
         s_vis += _score_vision(vs, m)
         s_cs += _score_cs(cs, m)
         s_surv += _score_survival(d, m)
-
     win_rate = tw / n * 100
     avg_kda = float(tk + ta) if td == 0 else (tk + ta) / td
     dims = {"wr": s_wr/n, "kda": s_kda/n, "dmg": s_dmg/n, "vis": s_vis/n, "cs": s_cs/n, "surv": s_surv/n}
     return win_rate, avg_kda, dims, n
 
+SCORE_FULL = lambda d: d["wr"]*0.30 + d["kda"]*0.20 + d["dmg"]*0.15 + d["vis"]*0.10 + d["cs"]*0.10 + d["surv"]*0.15
+SCORE_ARAM = lambda d: d["wr"]*0.30 + d["kda"]*0.30 + d["dmg"]*0.25 + d["surv"]*0.15
+
+# ================= 评分逻辑 =================
 async def fetch_player_rating(connection, puuid):
     if not puuid: return None
     tier = await get_player_tier(connection, puuid)
@@ -737,6 +740,8 @@ async def fetch_player_rating(connection, puuid):
             cat = _classify_queue(qid)
             if cat == "skip": continue
             stats = match['participants'][0]['stats']
+            if stats.get('kills', 0) == 0 and stats.get('deaths', 0) == 0 and stats.get('assists', 0) == 0:
+                continue
             buckets[cat].append({"stats": stats, "mins": max(dur / 60, 1)})
 
         nr, na, nn = len(buckets["ranked"]), len(buckets["aram"]), len(buckets["normal"])
@@ -760,11 +765,11 @@ async def fetch_player_rating(connection, puuid):
         win_rate, avg_kda, dims, _ = result
         score = score_fn(dims)
 
-        if score >= 75: tag, tag_color = "通天代", "#ff9e64"
-        elif score >= 65: tag, tag_color = "小代", "#e0af68"
-        elif score >= 55: tag, tag_color = "上等马", "#9ece6a"
-        elif score >= 45: tag, tag_color = "中等马", "#7aa2f7"
-        elif score >= 35: tag, tag_color = "下等马", "#a6adc8"
+        if score >= 85 and win_rate >= 58: tag, tag_color = "通天代", "#ff9e64"
+        elif score >= 72 and win_rate >= 54: tag, tag_color = "小代", "#e0af68"
+        elif score >= 58 and win_rate >= 50: tag, tag_color = "上等马", "#9ece6a"
+        elif score >= 44: tag, tag_color = "中等马", "#7aa2f7"
+        elif score >= 30: tag, tag_color = "下等马", "#a6adc8"
         else: tag, tag_color = "牛马", "#f7768e"
 
         details = {k: round(v, 1) for k, v in dims.items()}
