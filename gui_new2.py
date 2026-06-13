@@ -678,55 +678,87 @@ def _score_survival(d, game_minutes):
     if per_min <= 0.5: return 45 + (0.5 - per_min) * 150
     return max(0, 45 - (per_min - 0.5) * 60)
 
+QUEUE_RANKED = {420, 440}
+QUEUE_ARAM = {450, 2400}
+QUEUE_NORMAL = {430, 480}
+QUEUE_SKIP = {3140, 1700}
+REMAKE_SECONDS = 300
+MIN_GAMES = 3
+
+def _classify_queue(qid):
+    if qid in QUEUE_RANKED: return "ranked"
+    if qid in QUEUE_ARAM: return "aram"
+    if qid in QUEUE_NORMAL: return "normal"
+    return "skip"
+
+def _calc_score_group(games):
+    if not games: return None
+    n = len(games)
+    s_wr = s_kda = s_dmg = s_vis = s_cs = s_surv = 0
+    tw = tk = td = ta = 0
+
+    for g in games:
+        s = g['stats']; m = g['mins']
+        k, d, a = s.get('kills',0), s.get('deaths',0), s.get('assists',0)
+        gold = s.get('goldEarned',0)
+        dmg = s.get('totalDamageDealtToChampions',0)
+        vs = s.get('visionScore',0)
+        cs = s.get('totalMinionsKilled',0) + s.get('neutralMinionsKilled',0)
+
+        if s.get('win'): tw += 1
+        tk += k; td += d; ta += a
+        s_wr += 100 if s.get('win') else 0
+        s_kda += _score_kda(k, d, a)
+        s_dmg += _score_dmg(dmg, gold)
+        s_vis += _score_vision(vs, m)
+        s_cs += _score_cs(cs, m)
+        s_surv += _score_survival(d, m)
+
+    win_rate = tw / n * 100
+    avg_kda = float(tk + ta) if td == 0 else (tk + ta) / td
+    dims = {"wr": s_wr/n, "kda": s_kda/n, "dmg": s_dmg/n, "vis": s_vis/n, "cs": s_cs/n, "surv": s_surv/n}
+    return win_rate, avg_kda, dims, n
+
 async def fetch_player_rating(connection, puuid):
     if not puuid: return None
     tier = await get_player_tier(connection, puuid)
+    empty = {"tag": "未知", "color": "#a6adc8", "win_rate": 0, "kda": 0, "score": 0, "tier": tier, "details": {}}
     try:
         resp = await connection.request('get', f'/lol-match-history/v1/products/lol/{puuid}/matches')
-        if resp.status != 200: return {"tag": "未知", "color": "#a6adc8", "win_rate": 0, "kda": 0, "score": 0, "tier": tier, "details": {}}
+        if resp.status != 200: return empty
         matches = (await resp.json()).get('games', {}).get('games', [])
-        if not matches: return {"tag": "未知", "color": "#a6adc8", "win_rate": 0, "kda": 0, "score": 0, "tier": tier, "details": {}}
+        if not matches: return empty
 
-        n = min(len(matches), 20)
-        s_wr = s_kda = s_dmg = s_vis = s_cs = s_surv = 0
-        total_wins = total_kills = total_deaths = total_assists = 0
-
-        for match in matches[:n]:
+        buckets = {"ranked": [], "aram": [], "normal": []}
+        for match in matches[:20]:
+            dur = match.get('gameDuration', 1800)
+            if dur < REMAKE_SECONDS: continue
+            qid = match.get('queueId', 0)
+            cat = _classify_queue(qid)
+            if cat == "skip": continue
             stats = match['participants'][0]['stats']
-            duration = match.get('gameDuration', 1800)
-            mins = max(duration / 60, 1)
+            buckets[cat].append({"stats": stats, "mins": max(dur / 60, 1)})
 
-            k = stats.get('kills', 0)
-            d = stats.get('deaths', 0)
-            a = stats.get('assists', 0)
-            gold = stats.get('goldEarned', 0)
-            dmg = stats.get('totalDamageDealtToChampions', 0)
-            vs = stats.get('visionScore', 0)
-            cs = stats.get('totalMinionsKilled', 0) + stats.get('neutralMinionsKilled', 0)
+        nr, na, nn = len(buckets["ranked"]), len(buckets["aram"]), len(buckets["normal"])
 
-            if stats.get('win'): total_wins += 1
-            total_kills += k
-            total_deaths += d
-            total_assists += a
+        if nr >= MIN_GAMES:
+            result = _calc_score_group(buckets["ranked"][:20])
+            score_fn = SCORE_FULL
+        elif nr > 0 and (nr + nn) >= MIN_GAMES:
+            result = _calc_score_group((buckets["ranked"] + buckets["normal"])[:20])
+            score_fn = SCORE_FULL
+        elif na >= MIN_GAMES:
+            result = _calc_score_group(buckets["aram"][:20])
+            score_fn = SCORE_ARAM
+        else:
+            all_games = buckets["ranked"] + buckets["normal"] + buckets["aram"]
+            if not all_games: return empty
+            result = _calc_score_group(all_games[:20])
+            score_fn = SCORE_ARAM if nr == 0 and na > 0 else SCORE_FULL
 
-            s_wr += 100 if stats.get('win') else 0
-            s_kda += _score_kda(k, d, a)
-            s_dmg += _score_dmg(dmg, gold)
-            s_vis += _score_vision(vs, mins)
-            s_cs += _score_cs(cs, mins)
-            s_surv += _score_survival(d, mins)
-
-        win_rate = total_wins / n * 100
-        avg_kda = float(total_kills + total_assists) if total_deaths == 0 else (total_kills + total_assists) / total_deaths
-
-        avg_wr = s_wr / n
-        avg_kda_s = s_kda / n
-        avg_dmg = s_dmg / n
-        avg_vis = s_vis / n
-        avg_cs = s_cs / n
-        avg_surv = s_surv / n
-
-        score = avg_wr * 0.25 + avg_kda_s * 0.20 + avg_dmg * 0.15 + avg_vis * 0.10 + avg_cs * 0.10 + avg_surv * 0.20
+        if not result: return empty
+        win_rate, avg_kda, dims, _ = result
+        score = score_fn(dims)
 
         if score >= 75: tag, tag_color = "通天代", "#ff9e64"
         elif score >= 65: tag, tag_color = "小代", "#e0af68"
@@ -735,11 +767,12 @@ async def fetch_player_rating(connection, puuid):
         elif score >= 35: tag, tag_color = "下等马", "#a6adc8"
         else: tag, tag_color = "牛马", "#f7768e"
 
-        details = {"kda_s": avg_kda_s, "dmg": avg_dmg, "vis": avg_vis, "cs": avg_cs, "surv": avg_surv}
+        details = {k: round(v, 1) for k, v in dims.items()}
         return {"tag": tag, "color": tag_color, "win_rate": win_rate, "kda": avg_kda, "score": score, "tier": tier, "details": details}
     except Exception as e:
         print(f"[rating] 评分计算失败: {e}")
-        return {"tag": "未知", "color": "#a6adc8", "win_rate": 0, "kda": 0, "score": 0, "tier": tier, "details": {}}
+        return empty
+
 
 def render_team_table(team, team_label, ratings, border_color, bg_tint):
     rows = ""
