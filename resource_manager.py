@@ -1,6 +1,8 @@
 import os
 import sys
 import json
+import tempfile
+from threading import Lock
 
 def get_exe_dir():
     if getattr(sys, 'frozen', False):
@@ -8,34 +10,61 @@ def get_exe_dir():
     else:
         return os.path.dirname(os.path.abspath(__file__))
 
-# 直接指向整理好的 data 目录
+# 个人收藏存放在程序旁边；读取静态资源时也兼容 PyInstaller 的内部目录。
 DATA_DIR = os.path.join(get_exe_dir(), "data")
+BUNDLED_DATA_DIR = os.path.join(
+    getattr(sys, "_MEIPASS", os.path.join(get_exe_dir(), "_internal")), "data"
+) if getattr(sys, "frozen", False) else None
 RUNE_SAVE_FILE = os.path.join(DATA_DIR, "saved_runes.json")
 ITEM_SAVE_FILE = os.path.join(DATA_DIR, "saved_items.json")
+_collection_lock = Lock()
 
 STYLE_MAP = {}  
 PERK_MAP = {}   
 ITEM_MAP = {}   
 
+def get_data_path(*parts):
+    external = os.path.join(DATA_DIR, *parts)
+    if BUNDLED_DATA_DIR and not os.path.exists(external):
+        bundled = os.path.join(BUNDLED_DATA_DIR, *parts)
+        if os.path.exists(bundled):
+            return bundled
+    return external
+
+
+def read_local_resource(filename, empty):
+    try:
+        with open(get_data_path(filename), "r", encoding="utf-8-sig") as handle:
+            value = json.load(handle)
+        if not isinstance(value, type(empty)):
+            raise ValueError("文件的数据格式无效")
+        return value
+    except FileNotFoundError:
+        return empty
+    except (OSError, ValueError) as error:
+        print(f"[资源] 无法读取 {filename}: {error}")
+        return empty
+
+
 def init_local_resources():
     """初始化读取 data 目录下的本地资源"""
-    global STYLE_MAP, PERK_MAP, ITEM_MAP
-    
-    # 1. 解析符文
-    runes_path = os.path.join(DATA_DIR, "runesReforged.json")
-    if os.path.exists(runes_path):
-        with open(runes_path, 'r', encoding='utf-8') as f:
-            for tree in json.load(f):
-                STYLE_MAP[tree['id']] = {
-                    "name": tree['name'], 
-                    "icon": os.path.join(DATA_DIR, tree['icon']).replace('\\', '/')
-                }
-                for slot in tree['slots']:
-                    for rune in slot['runes']:
-                        PERK_MAP[rune['id']] = {
-                            "name": rune['name'], 
-                            "icon": os.path.join(DATA_DIR, rune['icon']).replace('\\', '/')
-                        }
+    STYLE_MAP.clear()
+    PERK_MAP.clear()
+    ITEM_MAP.clear()
+    for tree in read_local_resource("runesReforged.json", []):
+        try:
+            STYLE_MAP[tree["id"]] = {
+                "name": tree["name"],
+                "icon": get_data_path(tree["icon"]).replace("\\", "/"),
+            }
+            for slot in tree["slots"]:
+                for rune in slot["runes"]:
+                    PERK_MAP[rune["id"]] = {
+                        "name": rune["name"],
+                        "icon": get_data_path(rune["icon"]).replace("\\", "/"),
+                    }
+        except (KeyError, TypeError) as error:
+            print(f"[资源] 跳过无效的符文系: {error}")
                         
     # 2. 补全 9 个属性碎片 
     stat_mods = {
@@ -52,74 +81,113 @@ def init_local_resources():
     for mod_id, (name, icon_name) in stat_mods.items():
         PERK_MAP[mod_id] = {
             "name": name,
-            "icon": os.path.join(DATA_DIR, "perk-images", "StatMods", icon_name).replace('\\', '/')
+            "icon": get_data_path("perk-images", "StatMods", icon_name).replace("\\", "/")
         }
 
     # 3. 解析装备
-    item_path = os.path.join(DATA_DIR, "item.json")
-    if os.path.exists(item_path):
-        with open(item_path, 'r', encoding='utf-8') as f:
-            for item_id, info in json.load(f).get('data', {}).items():
-                icon_path = os.path.join(DATA_DIR, "item", info['image']['full']).replace('\\', '/')
-                ITEM_MAP[int(item_id)] = {"name": info['name'], "icon": icon_path}
+    items = read_local_resource("item.json", {}).get("data")
+    if not isinstance(items, dict):
+        return
+    for item_id, info in items.items():
+        try:
+            icon_path = get_data_path("images", "item", info["image"]["full"])
+            if not os.path.isfile(icon_path):
+                icon_path = get_data_path("item", info["image"]["full"])
+            ITEM_MAP[int(item_id)] = {"name": info["name"], "icon": icon_path.replace("\\", "/")}
+        except (KeyError, TypeError, ValueError) as error:
+            print(f"[资源] 跳过无效的装备 {item_id}: {error}")
 
 def get_perk(id): return PERK_MAP.get(id, {"name": f"未知({id})", "icon": ""})
 def get_style(id): return STYLE_MAP.get(id, {"name": f"未知({id})", "icon": ""})
 def get_item(id): return ITEM_MAP.get(id, {"name": f"未知({id})", "icon": ""})
 
 # ================= 收藏管理 =================
-def load_json(filepath):
-    if os.path.exists(filepath):
-        try:
-            with open(filepath, 'r', encoding='utf-8') as f: return json.load(f)
-        except Exception:
-            pass
-    return []
+def load_json(filepath, *, for_update=False):
+    try:
+        with open(filepath, "r", encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+        if not isinstance(data, list):
+            raise ValueError("收藏文件应为列表")
+        return data
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as error:
+        if for_update:
+            raise ValueError(f"无法读取收藏文件 {filepath}: {error}") from error
+        print(f"[收藏] 无法读取 {filepath}: {error}")
+        return []
 
 def save_json(filepath, data):
-    os.makedirs(os.path.dirname(filepath), exist_ok=True)
-    with open(filepath, 'w', encoding='utf-8') as f: json.dump(data, f, ensure_ascii=False, indent=2)
+    directory = os.path.dirname(os.path.abspath(filepath))
+    os.makedirs(directory, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory, delete=False
+        ) as handle:
+            temporary_path = handle.name
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+        os.replace(temporary_path, filepath)
+    finally:
+        if temporary_path and os.path.exists(temporary_path):
+            os.unlink(temporary_path)
 
-def get_saved_runes(): return load_json(RUNE_SAVE_FILE)
-def get_saved_items(): return load_json(ITEM_SAVE_FILE)
+def get_saved_runes():
+    with _collection_lock:
+        return load_json(RUNE_SAVE_FILE)
+
+
+def get_saved_items():
+    with _collection_lock:
+        return load_json(ITEM_SAVE_FILE)
+
+
 def save_rune(name, champion, primary, sub, perks):
-    data = get_saved_runes()
-    data.append({"name": name, "champion": champion, "primary": primary, "sub": sub, "perks": perks})
-    save_json(RUNE_SAVE_FILE, data)
-def delete_rune(index):
-    data = get_saved_runes()
-    if 0 <= index < len(data):
-        data.pop(index)
+    with _collection_lock:
+        data = load_json(RUNE_SAVE_FILE, for_update=True)
+        data.append({"name": name, "champion": champion, "primary": primary, "sub": sub, "perks": perks})
         save_json(RUNE_SAVE_FILE, data)
+
+
+def _delete_collection_entry(filepath, index):
+    with _collection_lock:
+        data = load_json(filepath)
+        if 0 <= index < len(data):
+            data.pop(index)
+            save_json(filepath, data)
+
+
+def delete_rune(index):
+    _delete_collection_entry(RUNE_SAVE_FILE, index)
+
+
 def save_item_set(name, champion, items):
-    data = get_saved_items()
-    data.append({"name": name, "champion": champion, "items": items})
-    save_json(ITEM_SAVE_FILE, data)
-def delete_item_set(index):
-    data = get_saved_items()
-    if 0 <= index < len(data):
-        data.pop(index)
+    with _collection_lock:
+        data = load_json(ITEM_SAVE_FILE, for_update=True)
+        data.append({"name": name, "champion": champion, "items": items})
         save_json(ITEM_SAVE_FILE, data)
+
+
+def delete_item_set(index):
+    _delete_collection_entry(ITEM_SAVE_FILE, index)
 
 # ================= LCU 一键应用符文 =================
 async def apply_rune_to_client(connection, name, primary, sub, perks):
     try:
         resp = await connection.request('get', '/lol-perks/v1/pages')
+        if not 200 <= resp.status < 300:
+            return False, f"读取符文页失败（客户端状态 {resp.status}）"
         pages = await resp.json()
         editable_page = next((p for p in pages if p.get('isEditable')), None)
-        
-        if not editable_page:
-            del_page = next((p for p in pages if not p.get('isActive') and p.get('isDeletable')), None)
-            if del_page: 
-                await connection.request('delete', f'/lol-perks/v1/pages/{del_page["id"]}')
-            else: 
-                return False, "符文页已满，请手动删除一页！"
-                
+
         rune_data = {"name": name[:15], "primaryStyleId": primary, "subStyleId": sub, "selectedPerkIds": perks, "current": True}
         if editable_page:
             res = await connection.request('put', f'/lol-perks/v1/pages/{editable_page["id"]}', json=rune_data)
         else:
             res = await connection.request('post', '/lol-perks/v1/pages', json=rune_data)
             
-        return (True, "应用成功！") if res.status == 200 else (False, "客户端拒绝了请求")
-    except Exception as e: return False, str(e)
+        if 200 <= res.status < 300:
+            return True, "应用成功！"
+        return False, f"客户端拒绝应用符文（状态 {res.status}）"
+    except Exception as error:
+        return False, str(error)

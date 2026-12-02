@@ -1,138 +1,183 @@
-# ddragon_images.py
-import sys
 import os
-import json
+import tempfile
+from time import monotonic
+
 import requests
 
-def get_exe_dir():
-    if getattr(sys, 'frozen', False):
-        return os.path.dirname(sys.executable)
-    else:
-        return os.path.dirname(os.path.abspath(__file__))
+from resource_manager import DATA_DIR, get_data_path, read_local_resource, save_json
 
-def _find_data_dir():
-    """Find data/ directory — checks exe level first, then _internal/data/."""
-    base = get_exe_dir()
-    path = os.path.join(base, "data")
-    if os.path.isdir(path):
-        return path
-    alt = os.path.join(base, "_internal", "data")
-    if os.path.isdir(alt):
-        return alt
-    return path
 
-DATA_DIR = _find_data_dir()
-IMAGES_DIR = os.path.join(DATA_DIR, "images")
-CHAMPION_IMG_DIR = os.path.join(IMAGES_DIR, "champion")
-ITEM_IMG_DIR = os.path.join(IMAGES_DIR, "item")
-SPELL_IMG_DIR = os.path.join(IMAGES_DIR, "spell")
+CDN_ROOT = "https://ddragon.leagueoflegends.com"
+RETRY_DELAY = 60
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+CHAMPION_KEY_CACHE = "images/champion/keys.json"
+SPELL_KEY_CACHE = "images/spell/keys.json"
 
-# 必须有英文映射表（用于下载头像）
-CHAMPION_KEY_CACHE = os.path.join(DATA_DIR, "champion_eng_keys.json")
+# 随包提供的技能图标可在首次离线打开时使用。
+LOCAL_SPELL_KEYS = {
+    "1": "SummonerBoost",
+    "3": "SummonerExhaust",
+    "4": "SummonerFlash",
+    "6": "SummonerHaste",
+    "7": "SummonerHeal",
+    "11": "SummonerSmite",
+    "12": "SummonerTeleport",
+    "13": "SummonerMana",
+    "14": "SummonerDot",
+    "21": "SummonerBarrier",
+    "30": "SummonerPoroRecall",
+    "31": "SummonerPoroThrow",
+    "32": "SummonerSnowball",
+    "39": "SummonerSnowURFSnowball_Mark",
+    "54": "Summoner_UltBookPlaceholder",
+    "55": "Summoner_UltBookSmitePlaceholder",
+    "2201": "SummonerCherryHold",
+    "2202": "SummonerCherryFlash",
+}
+
+
+def _valid_asset_key(value):
+    return isinstance(value, str) and value.isascii() and value.isidentifier()
+
+
+def _load_asset_keys(filename):
+    return {
+        key: value for key, value in read_local_resource(filename, {}).items()
+        if key.isdecimal() and _valid_asset_key(value)
+    }
+
 
 class ImageHelper:
     def __init__(self):
-        self.version = "14.7.1"
-        self.base_url = f"https://ddragon.leagueoflegends.com/cdn/{self.version}"
-        
-        for d in [IMAGES_DIR, CHAMPION_IMG_DIR, ITEM_IMG_DIR, SPELL_IMG_DIR]:
-            os.makedirs(d, exist_ok=True)
-            
-        self.update_version()
-        self.champion_id_to_eng = self.load_champion_keys()
-    
+        local_version = read_local_resource("item.json", {}).get("version")
+        self.version = local_version if isinstance(local_version, str) and local_version else "14.7.1"
+        self.champion_id_to_eng = _load_asset_keys("champion_eng_keys.json")
+        self.champion_id_to_eng.update(_load_asset_keys(CHAMPION_KEY_CACHE))
+        self._spell_id_to_eng = {**LOCAL_SPELL_KEYS, **_load_asset_keys(SPELL_KEY_CACHE)}
+        self._version_check_after = 0
+        self._cdn_retry_after = 0
+        self._catalog_retry_after = {}
+        self._image_retry_after = {}
+
+    @property
+    def base_url(self):
+        return f"{CDN_ROOT}/cdn/{self.version}"
+
     def update_version(self):
+        now = monotonic()
+        if now < self._version_check_after:
+            return
+        self._version_check_after = now + RETRY_DELAY
         try:
-            versions_url = "https://ddragon.leagueoflegends.com/api/versions.json"
-            self.version = requests.get(versions_url, timeout=5).json()[0]
-            self.base_url = f"https://ddragon.leagueoflegends.com/cdn/{self.version}"
-        except Exception as e:
-            print(f"[ddragon] 版本更新失败: {e}")
-            
-    def load_champion_keys(self):
-        """生成并加载英雄ID到英文名的映射（拳头图片接口只认英文）"""
-        if os.path.exists(CHAMPION_KEY_CACHE):
-            with open(CHAMPION_KEY_CACHE, 'r', encoding='utf-8') as f:
-                return json.load(f)
+            response = requests.get(f"{CDN_ROOT}/api/versions.json", timeout=3)
+            response.raise_for_status()
+            version = response.json()[0]
+            if not isinstance(version, str) or not version:
+                raise ValueError("版本号格式无效")
+            self.version = version
+            self._version_check_after = now + 3600
+        except (requests.ConnectionError, requests.Timeout) as error:
+            self._cdn_retry_after = now + RETRY_DELAY
+            print(f"[图标] 图标服务器暂不可用: {error}")
+        except (requests.RequestException, IndexError, KeyError, TypeError, ValueError) as error:
+            print(f"[图标] 版本更新失败: {error}")
+
+    def _update_catalog(self, catalog, filename, mapping):
+        now = monotonic()
+        if now < self._cdn_retry_after or now < self._catalog_retry_after.get(catalog, 0):
+            return
+        self.update_version()
+        if monotonic() < self._cdn_retry_after:
+            return
+        self._catalog_retry_after[catalog] = now + RETRY_DELAY
         try:
-            print("[系统] 正在生成英雄英文映射表...")
-            url = f"{self.base_url}/data/zh_CN/champion.json"
-            data = requests.get(url, timeout=10).json()
-            mapping = {}
-            for eng_name, info in data["data"].items():
-                champ_id = str(info["key"])
-                mapping[champ_id] = eng_name
-            
-            with open(CHAMPION_KEY_CACHE, 'w', encoding='utf-8') as f:
-                json.dump(mapping, f)
-            return mapping
-        except Exception as e:
-            print(f"生成英文映射表失败: {e}")
-            return {}
+            response = requests.get(f"{self.base_url}/data/zh_CN/{catalog}.json", timeout=5)
+            response.raise_for_status()
+            for asset_key, info in response.json()["data"].items():
+                if _valid_asset_key(asset_key):
+                    mapping[str(info["key"])] = asset_key
+            self._catalog_retry_after[catalog] = now + 3600
+            save_json(os.path.join(DATA_DIR, filename), mapping)
+        except (requests.ConnectionError, requests.Timeout):
+            self._cdn_retry_after = monotonic() + RETRY_DELAY
+        except (requests.RequestException, OSError, AttributeError, KeyError, TypeError, ValueError) as error:
+            print(f"[图标] 无法更新 {catalog} 图标映射: {error}")
+
+    def _get_icon_path(self, kind, key):
+        filename = f"{key}.png"
+        for parts in (("images", kind, filename), (kind, filename)):
+            path = get_data_path(*parts)
+            try:
+                if os.path.getsize(path) > len(PNG_SIGNATURE):
+                    return path
+            except OSError:
+                pass
+
+        cache_key = (kind, key)
+        now = monotonic()
+        if now < self._cdn_retry_after or now < self._image_retry_after.get(cache_key, 0):
+            return None
+
+        self.update_version()
+        if monotonic() < self._cdn_retry_after:
+            return None
+        destination = os.path.join(DATA_DIR, "images", kind, filename)
+        temp_path = None
+        try:
+            response = requests.get(f"{self.base_url}/img/{kind}/{filename}", timeout=4)
+            response.raise_for_status()
+            if not response.content.startswith(PNG_SIGNATURE):
+                raise ValueError("图标数据格式无效")
+            directory = os.path.dirname(destination)
+            os.makedirs(directory, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as handle:
+                temp_path = handle.name
+                handle.write(response.content)
+            os.replace(temp_path, destination)
+            self._image_retry_after.pop(cache_key, None)
+            return destination
+        except (requests.ConnectionError, requests.Timeout):
+            self._cdn_retry_after = monotonic() + RETRY_DELAY
+            return None
+        except (requests.RequestException, OSError, ValueError):
+            self._image_retry_after[cache_key] = monotonic() + RETRY_DELAY
+            return None
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
 
     def get_champion_icon_path(self, champion_id):
-        eng_name = self.champion_id_to_eng.get(str(champion_id))
-        if not eng_name: return None
-        local_path = os.path.join(CHAMPION_IMG_DIR, f"{eng_name}.png")
-        if not os.path.exists(local_path):
-            try:
-                url = f"{self.base_url}/img/champion/{eng_name}.png"
-                resp = requests.get(url, timeout=5)
-                if resp.status_code == 200:
-                    with open(local_path, 'wb') as f: f.write(resp.content)
-            except Exception:
-                return None
-        return local_path if os.path.exists(local_path) else None
+        key = str(champion_id)
+        if not key.isdecimal() or key == "0":
+            return None
+        if key not in self.champion_id_to_eng:
+            self._update_catalog("champion", CHAMPION_KEY_CACHE, self.champion_id_to_eng)
+        name = self.champion_id_to_eng.get(key)
+        return self._get_icon_path("champion", name) if name else None
 
     def get_item_icon_path(self, item_id):
-        if not item_id or item_id == 0: return None
-        local_path = os.path.join(ITEM_IMG_DIR, f"{item_id}.png")
-        if not os.path.exists(local_path):
-            try:
-                url = f"{self.base_url}/img/item/{item_id}.png"
-                resp = requests.get(url, timeout=5)
-                if resp.status_code == 200:
-                    with open(local_path, 'wb') as f: f.write(resp.content)
-            except Exception:
-                return None
-        return local_path if os.path.exists(local_path) else None
+        key = str(item_id)
+        if not key.isdecimal() or key == "0":
+            return None
+        return self._get_icon_path("item", key)
 
-    def _ensure_spell_map(self):
-        """Build spell_id (string) → English key mapping from Data Dragon."""
-        if hasattr(self, '_spell_id_to_eng'):
-            return
-        self._spell_id_to_eng = {}
-        try:
-            url = f"{self.base_url}/data/zh_CN/summoner.json"
-            data = requests.get(url, timeout=10).json()
-            for eng_key, info in data.get('data', {}).items():
-                spell_id = str(info.get('key', ''))
-                if spell_id:
-                    self._spell_id_to_eng[spell_id] = eng_key
-        except Exception as e:
-            print(f"[ddragon] 技能映射加载失败: {e}")
+    def get_profile_icon_path(self, icon_id):
+        key = str(icon_id)
+        return self._get_icon_path("profileicon", key) if key.isdecimal() else None
 
     def get_spell_icon_path(self, spell_id):
-        """Download and return local path for a summoner spell icon by numeric ID."""
-        if not spell_id or spell_id == 0:
+        key = str(spell_id)
+        if not key.isdecimal() or key == "0":
             return None
-        self._ensure_spell_map()
-        eng_key = self._spell_id_to_eng.get(str(spell_id))
-        if not eng_key:
-            return None
-        local_path = os.path.join(SPELL_IMG_DIR, f"{eng_key}.png")
-        if not os.path.exists(local_path):
-            try:
-                url = f"{self.base_url}/img/spell/{eng_key}.png"
-                resp = requests.get(url, timeout=5)
-                if resp.status_code == 200:
-                    with open(local_path, 'wb') as f:
-                        f.write(resp.content)
-            except Exception:
-                return None
-        return local_path if os.path.exists(local_path) else None
+        if key not in self._spell_id_to_eng:
+            self._update_catalog("summoner", SPELL_KEY_CACHE, self._spell_id_to_eng)
+        name = self._spell_id_to_eng.get(key)
+        return self._get_icon_path("spell", name) if name else None
+
 
 _image_helper = None
+
+
 def get_image_helper():
     global _image_helper
     if _image_helper is None:
